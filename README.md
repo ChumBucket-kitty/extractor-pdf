@@ -1,6 +1,6 @@
 # PDF → Excel | Materiales
 
-Extractor de partidas de facturas, pedidos y órdenes de compra mediante Python y Streamlit. Procesa múltiples documentos, permite editar las partidas y exporta un Excel con materiales, control por página y texto original.
+Extractor de partidas de facturas, pedidos y órdenes de compra mediante Python y Streamlit. Procesa múltiples documentos, permite editar las partidas y exporta un Excel limpio con los campos comerciales de cada documento.
 
 ## Streamlit Community Cloud
 
@@ -20,13 +20,15 @@ python -m streamlit run app.py
 
 Para OCR local, instala Tesseract y los idiomas español e inglés. Configura TESSDATA_PREFIX si PyMuPDF no encuentra los datos de idioma.
 
-## Alcance
+## Uso y alcance
 
 - Adaptadores para CFDI Porrúa, Vanjupe y Books2Go; tablas geométricas para Buscalibre, Cosmos y otros formatos con encabezados reconocibles.
-- OCR opcional para páginas escaneadas y extracción aproximada para formatos desconocidos.
+- Reconocimiento automático de páginas escaneadas en español e inglés, sin configuración visible para el usuario. Extracción aproximada para formatos desconocidos.
 - Validación de ISBN, diferencias entre cantidades e importes y avisos por página.
 - Los datos ausentes permanecen vacíos. No se agrupan partidas ni se convierten monedas.
-- Las alertas y los netos no se recalculan al editar la tabla; contrasta los totales con el original.
+- La interfaz solo solicita cargar PDF, extraer materiales y descargar Excel. Permite editar, agregar o quitar partidas.
+- El Excel conserva ISBN/código, descripción y cantidad; los demás campos comerciales aparecen únicamente si contienen datos. No exporta metadatos técnicos, alertas, cálculos derivados ni texto original. Evita duplicar códigos de barras idénticos al código principal.
+- Si se cargan varios documentos, cada uno se exporta en una hoja independiente. Las observaciones de la extracción se muestran en pantalla y no se recalculan tras editar; contrasta las cantidades e importes con el original.
 - Se ha probado el motor con documentos digitales; la interfaz remota y el OCR con escaneos reales requieren pruebas adicionales. No se garantiza la cobertura universal.
 
 ## Privacidad y licencias
