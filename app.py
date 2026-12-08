@@ -1,102 +1,191 @@
 import io
 import hashlib
+import re
+
 import pandas as pd
 import streamlit as st
-import fitz
-from extractor import extract, COLS
-from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-st.set_page_config(page_title='PDF → Excel | Materiales', page_icon='📄', layout='wide')
+from extractor import extract, COLS
+
+st.set_page_config(page_title="PDF a Excel", page_icon="📄", layout="wide")
+
+CORE = ["ISBN / Código", "Descripción", "Cantidad"]
+OPTIONAL = [
+    "Editorial", "Unidad", "Código de barras", "Código interno",
+    "Precio unitario", "Descuento %", "Descuento importe", "Importe",
+    "Impuesto", "Moneda",
+]
+NUMERIC = {"Cantidad", "Precio unitario", "Descuento %", "Descuento importe", "Importe", "Impuesto"}
+CODES = {"ISBN / Código", "Código de barras", "Código interno"}
 
 
-def excel_bytes(items, logs, raw):
-    stream=io.BytesIO()
-    with pd.ExcelWriter(stream,engine='openpyxl') as w:
-        items.to_excel(w,sheet_name='Materiales',index=False)
-        logs.to_excel(w,sheet_name='Control de páginas',index=False)
-        # Excel has a 32,767 character cell limit. Split long pages without losing text.
-        chunks=[]
-        for r in raw.to_dict('records'):
-            t=r['Texto']; chunks.extend({'Archivo':r['Archivo'],'Página':r['Página'],'Fragmento':j//30000+1,'Texto':t[j:j+30000]} for j in range(0,max(1,len(t)),30000))
-        pd.DataFrame(chunks,columns=['Archivo','Página','Fragmento','Texto']).to_excel(w,sheet_name='Texto original',index=False)
-        for ws in w.book.worksheets:
-            ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
+def nonempty(s):
+    return s.notna() & s.astype("string").str.strip().ne("").fillna(False)
+
+
+def clean_materials(items):
+    """Keep business fields only; omit completely empty and redundant columns."""
+    d = items.reindex(columns=COLS).copy()
+    primary = d["Código"].astype("string").where(nonempty(d["Código"]), d["ISBN"].astype("string"))
+    primary = primary.where(nonempty(primary), d["Código de barras"].astype("string"))
+    d["ISBN / Código"] = primary
+    # A barcode or internal code is useful only when it adds information.
+    for c in ("Código de barras", "Código interno"):
+        values = d[c].astype("string").str.strip()
+        different = values.ne(primary.str.strip()).fillna(True)
+        d[c] = values.where(different & nonempty(values))
+    for c in CORE + OPTIONAL:
+        if c in NUMERIC:
+            d[c] = pd.to_numeric(d[c], errors="coerce").astype(float)
+        else:
+            d[c] = d[c].astype("string").str.strip()
+            d[c] = d[c].mask(d[c].str.lower().isin(["", "null", "none", "nan"]))
+    return d[CORE + [c for c in OPTIONAL if nonempty(d[c]).any()]].reset_index(drop=True)
+
+
+def sheet_name(filename, used):
+    name = re.sub(r"(?i)\.pdf$", "", filename)
+    name = re.sub(r"[\[\]:*?/\\]", "_", name).strip().strip("'").strip() or "Materiales"
+    base = name[:31].rstrip("'") or "Materiales"
+    name = base
+    i = 2
+    while name.casefold() in used:
+        suffix = f" ({i})"
+        name = base[:31-len(suffix)] + suffix
+        i += 1
+    used.add(name.casefold())
+    return name
+
+
+def excel_bytes(documents):
+    stream = io.BytesIO()
+    used = set()
+    with pd.ExcelWriter(stream, engine="openpyxl") as writer:
+        for filename, items in documents:
+            name = "Materiales" if len(documents) == 1 else sheet_name(filename, used)
+            items.to_excel(writer, sheet_name=name, index=False)
+            ws = writer.sheets[name]
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
             for c in ws[1]:
-                c.fill=PatternFill('solid',fgColor='25364B'); c.font=Font(color='FFFFFF',bold=True)
-            for col in ws.columns:
-                name=col[0].value; idx=col[0].column
-                ws.column_dimensions[get_column_letter(idx)].width= min(75,max(14,len(str(name))+3, max((len(str(c.value or '')) for c in list(col)[1:100]),default=0)+2))
-                for c in list(col)[1:]:
-                    if isinstance(c.value,str): c.data_type='s' # Never interpret extracted text as a formula.
-                    if name in ('Código','ISBN','Código interno','Código de barras','Clave SAT','Clave unidad'): c.number_format='@'
-                    elif name in ('Precio unitario','Importe','Descuento importe','Neto calculado','Impuesto','Descuento %'): c.number_format='#,##0.00'
-                    if name=='Alertas' and c.value: c.fill=PatternFill('solid',fgColor='FFF1C2')
+                c.fill = PatternFill("solid", fgColor="25364B")
+                c.font = Font(color="FFFFFF", bold=True)
+            for idx, title in enumerate(items.columns, 1):
+                width = max(14, len(title)+3)
+                for row in ws.iter_rows(min_row=2, min_col=idx, max_col=idx):
+                    c = row[0]
+                    if isinstance(c.value, str):
+                        c.data_type = "s"
+                    if title in CODES:
+                        c.number_format = "@"
+                    elif title in NUMERIC - {"Cantidad"}:
+                        c.number_format = "#,##0.00"
+                    elif title == "Cantidad":
+                        c.number_format = "#,##0.##"
+                    width = max(width, min(75, len(str(c.value or ""))+2))
+                ws.column_dimensions[get_column_letter(idx)].width = min(75, width)
     return stream.getvalue()
 
-st.title('PDF → Excel')
-st.caption('Extractor de materiales · Facturas, órdenes de compra y reposiciones')
-with st.sidebar:
-    st.header('Configuración')
-    ocr=st.selectbox('Reconocimiento OCR',['Automático','Desactivado','Forzar OCR'])
-    lang=st.text_input('Idiomas OCR','spa+eng',help='Requiere Tesseract y sus modelos instalados.')
-    st.info('Los PDF se procesan en el servidor que ejecuta la aplicación. Si usas Streamlit Cloud, evita cargar documentos confidenciales sin autorización. No se utilizan API de extracción externas.')
-files=st.file_uploader('Selecciona documentos PDF',type=['pdf'],accept_multiple_files=True)
+
+st.title("PDF a Excel")
+st.caption("Convierte facturas y órdenes de compra en listas de materiales.")
+
+files = st.file_uploader(
+    "Selecciona tus archivos PDF",
+    type=["pdf"],
+    accept_multiple_files=True,
+)
 if not files:
-    st.info('Carga uno o varios documentos para comenzar. No se agrupan códigos repetidos automáticamente.')
+    st.info("Carga uno o varios PDF para comenzar.")
+    st.caption("Los documentos se procesan en el servidor de la aplicación. No cargues información confidencial sin autorización.")
     st.stop()
-blobs=[(f.name,f.getvalue()) for f in files]
-key=tuple((n,hashlib.sha256(b).hexdigest()) for n,b in blobs)
-if st.button('Extraer materiales',type='primary'):
-    ds=[]; ls=[]; rs=[]; progress=st.progress(0,text='Procesando archivos…')
-    for i,(name,data) in enumerate(blobs):
+
+blobs = [(f.name, f.getvalue()) for f in files]
+key = tuple((name, hashlib.sha256(data).hexdigest()) for name, data in blobs)
+
+if st.button("Extraer materiales", type="primary"):
+    st.session_state.pop("simple_result", None)
+    results = []
+    progress = st.progress(0, text="Procesando documentos…")
+    for i, (name, data) in enumerate(blobs):
         try:
-            d,l,r=extract(data,name,{'Automático':'auto','Desactivado':'off','Forzar OCR':'always'}[ocr],lang)
-            ds.append(d); ls.append(l); rs.append(r)
-        except Exception as e:
-            ls.append(pd.DataFrame([{'Archivo':name,'Página':None,'Partidas':0,'Método':'Error','Observación':str(e)}]))
-        progress.progress((i+1)/len(blobs),text=f'{i+1} de {len(blobs)} documentos')
-    st.session_state['result']=(key,pd.concat(ds,ignore_index=True) if ds else pd.DataFrame(columns=COLS),pd.concat(ls,ignore_index=True),pd.concat(rs,ignore_index=True) if rs else pd.DataFrame(columns=['Archivo','Página','Texto']))
-    st.session_state['run_id']=st.session_state.get('run_id',0)+1
+            items, logs, _ = extract(data, name, ocr="auto", lang="spa+eng")
+            warnings = []
+            for row in logs.to_dict("records"):
+                if row.get("Observación") or row.get("Partidas", 0) == 0:
+                    warnings.append(f"Página {row.get('Página', '?')}: revisar si faltan materiales o datos.")
+            flagged = int(items["Alertas"].fillna("").ne("").sum())
+            results.append({
+                "name": name, "items": clean_materials(items),
+                "warnings": warnings, "flagged": flagged, "error": False,
+            })
+        except Exception:
+            results.append({
+                "name": name, "items": pd.DataFrame(columns=CORE),
+                "warnings": ["No se pudo leer este documento. Comprueba que el PDF sea válido y no esté protegido."],
+                "flagged": 0, "error": True,
+            })
+        progress.progress((i+1)/len(blobs), text=f"Procesando documentos: {i+1} de {len(blobs)}")
     progress.empty()
-result=st.session_state.get('result')
-if not result or result[0]!=key: st.stop()
-_,items,logs,raw=result
-m1,m2,m3,m4=st.columns(4)
-m1.metric('Documentos',len(blobs)); m2.metric('Partidas detectadas',len(items)); m3.metric('Piezas detectadas',f'{pd.to_numeric(items.Cantidad,errors="coerce").sum():,.2f}'.rstrip('0').rstrip('.')); m4.metric('Partidas con alertas',int(items.Alertas.fillna('').ne('').sum()))
-t1,t2,t3=st.tabs(['Materiales','Control y revisión','Documento original'])
-with t1:
-    st.caption('Edita las celdas o añade las partidas omitidas. Los importes y las alertas provienen de la extracción inicial; revisa los cálculos después de editar.')
-    config={c:st.column_config.TextColumn(c) for c in ['Código','ISBN','Código de barras','Código interno','Clave SAT','Clave unidad']}
-    editable=items.copy()
-    for c in ['Cantidad','Precio unitario','Descuento %','Descuento importe','Importe','Impuesto','Neto calculado']:
-        editable[c]=pd.to_numeric(editable[c],errors='coerce').astype(float)
-    for c in set(COLS)-{'Página','Cantidad','Precio unitario','Descuento %','Descuento importe','Importe','Impuesto','Neto calculado'}:
-        editable[c]=editable[c].astype('string')
-    editable['Página']=pd.to_numeric(editable['Página'],errors='coerce').astype('Int64')
-    edited=st.data_editor(editable,hide_index=True,use_container_width=True,num_rows='dynamic',column_config=config,key=f'editor_{st.session_state.run_id}')
-    st.download_button('Descargar Excel (.xlsx)',excel_bytes(edited,logs,raw),'materiales_extraidos.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',type='primary')
-with t2:
-    st.subheader('Control de extracción por página')
-    st.dataframe(logs,hide_index=True,use_container_width=True)
-    st.subheader('Partidas con observaciones')
-    st.dataframe(edited[edited.Alertas.fillna('').ne('')],hide_index=True,use_container_width=True)
-    st.subheader('Importes por documento y moneda')
-    if len(edited):
-        grp=edited.groupby(['Archivo','Moneda'],dropna=False)
-        summary=grp[['Cantidad','Importe','Descuento importe','Neto calculado']].sum(min_count=1).reset_index()
-        summary['Partidas']=grp.size().values
-        st.dataframe(summary,hide_index=True,use_container_width=True)
-    st.warning('Las páginas sin partidas o con OCR requieren revisión. El programa no garantiza detectar todas las filas en formatos desconocidos.')
-with t3:
-    idx=st.selectbox('Archivo',range(len(blobs)),format_func=lambda x:blobs[x][0])
-    name,data=blobs[idx]
-    try:
-        with fitz.open(stream=data,filetype='pdf') as doc:
-            pn=st.number_input('Página',min_value=1,max_value=len(doc),value=1,key=f'page_{idx}_{hashlib.sha256(data).hexdigest()[:12]}')
-            a,b=st.columns(2)
-            with a: st.image(doc[int(pn)-1].get_pixmap(matrix=fitz.Matrix(1.5,1.5)).tobytes('png'),use_container_width=True)
-            with b:
-                matches=raw[(raw.Archivo==name)&(raw.Página==pn)]
-                st.text_area('Texto recuperado',matches.iloc[0].Texto if len(matches) else '',height=650,key=f'raw_{idx}_{pn}_{st.session_state.run_id}')
-    except Exception as e: st.error(str(e))
+    st.session_state["simple_result"] = (key, results)
+    st.session_state["simple_run"] = st.session_state.get("simple_run", 0)+1
+
+result = st.session_state.get("simple_result")
+if not result or result[0] != key:
+    st.stop()
+
+results = result[1]
+count = sum(len(r["items"]) for r in results)
+pieces = sum(r["items"]["Cantidad"].sum() for r in results)
+a, b, c = st.columns(3)
+a.metric("Documentos", len(results))
+b.metric("Partidas", count)
+c.metric("Piezas", f"{pieces:,.2f}".rstrip("0").rstrip("."))
+
+needs_review = any(r["warnings"] or r["flagged"] or r["items"].empty for r in results)
+if needs_review:
+    st.warning("Algunos datos necesitan revisión. Compara los materiales con el PDF antes de descargar.")
+    with st.expander("Ver observaciones"):
+        for r in results:
+            if r["warnings"] or r["flagged"] or r["items"].empty:
+                st.markdown("**"+r["name"]+"**")
+                if r["flagged"]:
+                    st.write(f"{r['flagged']} partidas requieren comprobar códigos, cantidades o importes.")
+                for warning in r["warnings"]:
+                    st.write(warning)
+                if r["items"].empty and not r["error"]:
+                    st.write("No se encontraron materiales.")
+else:
+    st.success("Extracción terminada. Revisa la tabla antes de descargar.")
+
+st.subheader("Materiales")
+st.caption("Puedes corregir las celdas, agregar filas o eliminar partidas antes de exportar.")
+
+documents = []
+run = st.session_state["simple_run"]
+containers = st.tabs([r["name"] for r in results]) if len(results)>1 else [st.container()]
+for i, (r, area) in enumerate(zip(results, containers)):
+    with area:
+        if r["error"]:
+            st.error("No se pudo procesar este archivo.")
+            continue
+        if r["items"].empty:
+            st.info("No se encontraron materiales automáticamente. Puedes añadirlos manualmente.")
+        edited = st.data_editor(
+            r["items"], hide_index=True, use_container_width=True,
+            num_rows="dynamic", key=f"materials_{run}_{i}",
+            column_config={c: st.column_config.TextColumn(c) for c in CODES if c in r["items"]},
+        )
+        documents.append((r["name"], edited))
+
+if documents:
+    if len(documents)>1:
+        st.caption("El Excel tendrá una hoja por documento para no mezclar pedidos ni facturas.")
+    st.download_button(
+        "Descargar Excel", excel_bytes(documents),
+        file_name="materiales.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+    )
