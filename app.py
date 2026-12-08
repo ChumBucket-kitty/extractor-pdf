@@ -99,7 +99,6 @@ files = st.file_uploader(
 )
 if not files:
     st.info("Carga uno o varios PDF para comenzar.")
-    st.caption("Los documentos se procesan en el servidor de la aplicación. No cargues información confidencial sin autorización.")
     st.stop()
 
 blobs = [(f.name, f.getvalue()) for f in files]
